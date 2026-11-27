@@ -1,0 +1,253 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'Dockerfile'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Overwrite a version that is already published'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  BINARY: imds-bridge
+  IMAGE: ghcr.io/${{ github.repository_owner }}/imds-bridge
+
+jobs:
+  detect:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      version: ${{ steps.detect.outputs.version }}
+      release: ${{ steps.detect.outputs.release }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Detect the image release
+        id: detect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force }}
+        run: .github/scripts/detect-release.sh
+
+  test:
+    needs: detect
+    if: needs.detect.outputs.release == 'true'
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy, llvm-tools-preview
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Install cargo-llvm-cov and cargo-audit
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-llvm-cov,cargo-audit
+
+      - name: Run tests with coverage (minimum 70%)
+        run: cargo llvm-cov --locked --fail-under-lines 70
+
+      - name: Audit the lockfile
+        run: cargo audit
+
+  build:
+    needs: [detect, test]
+    name: build (${{ matrix.arch }})
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-musl
+          - arch: arm64
+            target: aarch64-unknown-linux-musl
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.0
+          targets: ${{ matrix.target }}
+
+      - name: Install cargo-zigbuild
+        # zig 0.16.0 builds of static musl binaries grow memory without bound at runtime
+        run: pip install ziglang==0.15.2 && cargo install cargo-zigbuild --version 0.23.0 --locked
+
+      - name: Cache cargo registry
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-release-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build static binary
+        run: |
+          cargo zigbuild --release --locked --target "${TARGET}" --bin "${BINARY}"
+          cp "target/${TARGET}/release/${BINARY}" "${BINARY}-linux-${ARCH}"
+          file "${BINARY}-linux-${ARCH}"
+          file "${BINARY}-linux-${ARCH}" | grep -q 'statically linked'
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.arch }}
+          path: ${{ env.BINARY }}-linux-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+  scan:
+    needs: build
+    name: scan (no critical or high)
+    runs-on: ubuntu-26.04
+    env:
+      TRIVY_VERSION: v0.76.2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Download binaries
+        uses: actions/download-artifact@v7
+        with:
+          pattern: binary-*
+          merge-multiple: true
+
+      - name: Scan the lockfile
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+          version: ${{ env.TRIVY_VERSION }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the images to scan
+        run: |
+          for arch in amd64 arm64; do
+            docker buildx build --platform "linux/${arch}" --load --tag "scan:${arch}" .
+          done
+
+      - name: Scan the amd64 image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: scan:amd64
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+          version: ${{ env.TRIVY_VERSION }}
+
+      - name: Scan the arm64 image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: scan:arm64
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+          version: ${{ env.TRIVY_VERSION }}
+
+  image:
+    needs: [detect, build, scan]
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.detect.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Download binaries
+        uses: actions/download-artifact@v7
+        with:
+          pattern: binary-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          provenance: false
+          sbom: false
+
+      - name: Verify both platforms
+        run: |
+          platforms=$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{range .Manifest.Manifests}}{{.Platform.OS}}/{{.Platform.Architecture}} {{end}}')
+          echo "${IMAGE}:${VERSION} platforms: ${platforms}"
+          for platform in linux/amd64 linux/arm64; do
+            [[ " ${platforms}" == *" ${platform} "* ]] || { echo "::error::${platform} missing from ${IMAGE}:${VERSION}"; exit 1; }
+          done
+          docker run --rm "${IMAGE}:${VERSION}" --version
+          {
+            echo "## ${IMAGE##*/} ${VERSION}"
+            echo ""
+            echo "\`\`\`console"
+            echo "docker pull ${IMAGE}:${VERSION}"
+            echo "\`\`\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
