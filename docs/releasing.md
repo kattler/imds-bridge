@@ -9,7 +9,7 @@ A release starts on a push to `main` that changes the version label in the Docke
 ## Steps
 
 1. Bump the version in `Cargo.toml` and the `Dockerfile` label together.
-2. Add the release to `CHANGELOG.md`.
+2. Add the release to `CHANGELOG.md`, headed by the version and the release date as `YYYY-MM-DD KST`.
 3. Push to `main`.
 
 The release runs these jobs in order, and a failing job stops the release before anything is pushed.

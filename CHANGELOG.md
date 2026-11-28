@@ -1,8 +1,8 @@
 # Changelog
 
-Notable changes to the imds-bridge app (the container image), newest first. Entries are headed by the image version and its release date (KST).
+Notable changes to the imds-bridge app (the container image), newest first. Entries are headed by the image version and its release date as `YYYY-MM-DD KST`.
 
-## 0.1.0
+## 0.1.0 (2026-11-27 KST)
 
 Initial release.
 
