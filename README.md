@@ -1,3 +1,5 @@
+<p align="center"><a href="https://github.com/kattler"><img src="https://raw.githubusercontent.com/kattler/assets/main/logos/cow/cow-head-green.svg" width="96" alt="kattler"></a></p>
+
 # imds-bridge
 
 [![Container](https://img.shields.io/badge/ghcr.io-imds--bridge-black?style=flat-square&logo=docker&logoColor=white)](https://github.com/kattler/imds-bridge/pkgs/container/imds-bridge)
