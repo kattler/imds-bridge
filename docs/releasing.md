@@ -32,3 +32,7 @@ To rebuild a published version, run the Release workflow by hand with `force` en
 ## Toolchain pins
 
 The build pins Rust 1.100.1, zig 0.15.2, and cargo-zigbuild 0.23.0. Statically linked musl binaries built with zig 0.16.0 grew their memory without bound at runtime, so bump zig only after watching the memory of a rebuilt image stay flat.
+
+## Conclusion
+
+A release needs one push to `main` that bumps the version in `Cargo.toml`, the `Dockerfile` label, and `CHANGELOG.md` together. Every gate runs before the image is pushed, so a failed test or scan leaves the published version untouched.
